@@ -247,11 +247,11 @@ def main():
                 
                 # ========== POLLING JOB RUN STATUS ==========
                 print("\n=== POLLING JOB RUN STATUS ===")
-                job_finished = False
+                job_done = False
                 job_attempt = 0
                 max_job_attempts = 30
                 
-                while not job_finished and job_attempt < max_job_attempts:
+                while not job_done and job_attempt < max_job_attempts:
                     time.sleep(3)  # Wait 3 seconds between polls
                     
                     job_status = client.get_job_run_status(job_id, job_run_id)
@@ -265,11 +265,13 @@ def main():
                           f"Completed={status_info.get('completed')}, "
                           f"Errors={status_info.get('errors')}")
                     
-                    if job_status.get('finished'):
-                        job_finished = True
+                    # "finished" stays false while entries await review
+                    awaiting_review = not job_status.get('finished') and status_info.get('queued') == 0
+                    if job_status.get('finished') or awaiting_review:
+                        job_done = True
                         
                         # ========== GENERATE REVIEW DOCUMENT ==========
-                        if job.get('reviewRequired') and status_info.get('review', 0) > 0:
+                        if awaiting_review:
                             print("\n=== GENERATING REVIEW DOCUMENT ===")
                             try:
                                 review_doc = client.get_run_review_document(job_id, job_run_id)
@@ -278,13 +280,13 @@ def main():
                                 # ========== DELIVER JOB RUN ==========
                                 print("\n=== DELIVERING JOB RUN (after review) ===")
                                 deliver_response = client.deliver_job_run_entries(job_id, job_run_id)
-                                print(f"Job delivered successfully")
+                                print(json.dumps(deliver_response, indent=2))
                             except Exception as e:
                                 print(f"Error in review/deliver: {e}")
                         else:
                             print("\nNo review required or no items in review status.")
                 
-                if not job_finished:
+                if not job_done:
                     print(f"Job run did not finish within {max_job_attempts} attempts")
                     
             except Exception as e:

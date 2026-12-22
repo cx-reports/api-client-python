@@ -1,1 +1,1 @@
-from .v1.client import CxReportClientV1
+from .v1.client import CxReportClientV1, CxReportsError
