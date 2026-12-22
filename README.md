@@ -38,6 +38,8 @@ with open("report.pdf", "wb") as f:
     f.write(pdf)
 ```
 
+Importing from the top-level `v1` module (`from v1 import CxReportClientV1`) is deprecated and will be removed in 1.0.0.
+
 ### Authentication
 
 The client uses Bearer-token authentication. Generate a Personal Access Token from the CxReports UI under **Account → API tokens** and pass it as the `token` constructor argument. Tokens are sent in the `Authorization: Bearer <token>` header on every request.
