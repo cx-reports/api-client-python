@@ -10,7 +10,7 @@ The client wraps the CxReports v1 REST API. It handles authentication, URL const
 - **Asynchronous export** for large or slow reports — start, poll, download
 - **Temporary data** — push a JSON payload once, reference it by ID across multiple report runs
 - **Themes & templates** — list and override per request
-- **Jobs** — list, start runs, poll status, generate review documents, deliver entries
+- **Jobs** — list, start and cancel runs, poll status, list entries, generate review documents, deliver entries
 - **Iframe-friendly preview URLs** with single-use nonce tokens
 - **Multi-workspace** — every method accepts an optional `workspace_id` to target a specific workspace without re-instantiating the client
 
@@ -20,7 +20,7 @@ The client wraps the CxReports v1 REST API. It handles authentication, URL const
 pip install cxreports-api-client
 ```
 
-Requires Python 3.7+ and `requests`.
+Requires Python 3.7+ and `requests`. Python 3.11 or later is recommended: older versions no longer get security fixes, and versions before 3.10 can only install `requests` and `urllib3` releases with known vulnerabilities.
 
 ## Quick start
 
@@ -38,9 +38,19 @@ with open("report.pdf", "wb") as f:
     f.write(pdf)
 ```
 
+Importing from the top-level `v1` module (`from v1 import CxReportClientV1`) is deprecated and will be removed in 1.0.0.
+
 ### Authentication
 
 The client uses Bearer-token authentication. Generate a Personal Access Token from the CxReports UI under **Account → API tokens** and pass it as the `token` constructor argument. Tokens are sent in the `Authorization: Bearer <token>` header on every request.
+
+### Timeout
+
+By default the client waits for a response indefinitely. Pass `timeout` (seconds) to limit how long it waits for the server; rendering a PDF with `get_pdf` or `post_pdf` counts as waiting, so allow enough time for your reports.
+
+```python
+client = CxReportClientV1(base_url, 1, token, timeout=120)
+```
 
 ### Targeting workspaces
 
@@ -71,7 +81,7 @@ reports = client.get_reports()
 # Filtered by report type code
 reports = client.get_reports(type="other")
 
-# Page metadata (useful for excludePages-style operations later on)
+# Pages of a report (their ids are what excludePages takes)
 pages = client.get_report_pages(report_id=160)
 ```
 
@@ -94,6 +104,10 @@ pdf = client.get_pdf(160, {
 
 # Override theme or template (by id or code)
 pdf = client.get_pdf(160, theme="3", template="Default")
+
+# Another format (docx, xlsx, pptx, html), or an accessible PDF (PDF/UA-1)
+docx = client.get_pdf(160, {"format": "docx"})
+pdf = client.get_pdf(160, {"accessible": True})
 ```
 
 ### `POST` — large payloads
@@ -111,6 +125,18 @@ pdf = client.post_pdf(160, {
     "format": "pdf",
     "theme": "3",
     "template": "2",
+})
+```
+
+`post_pdf` does not take a `tempDataId`; use `get_pdf` or the asynchronous export for reports that read temporary data.
+
+Only `post_pdf` can protect the file. `password` works for pdf, docx, xlsx and pptx; `allowPrinting` and `allowCopying` are PDF permissions.
+
+```python
+pdf = client.post_pdf(160, {
+    "password": password,
+    "allowPrinting": True,
+    "allowCopying": False,
 })
 ```
 
@@ -155,6 +181,14 @@ temp_data_id = temp["tempDataId"]
 pdf = client.get_pdf(160, {"tempDataId": temp_data_id})
 ```
 
+Pass `expiry_date` to set when the data expires:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+temp = client.push_temporary_data(data, expiry_date=datetime.now(timezone.utc) + timedelta(hours=1))
+```
+
 ## Preview URLs (iframe embedding)
 
 Returns a nonce-signed URL suitable for embedding in an `<iframe>` — the nonce is single-use and converts to a session cookie on first navigation, so the API token never leaves the server.
@@ -162,6 +196,7 @@ Returns a nonce-signed URL suitable for embedding in an `<iframe>` — the nonce
 ```python
 url = client.get_preview_url(160)
 url_with_data = client.get_preview_url(160, {"tempDataId": temp_data_id})
+url_without_pages = client.get_preview_url(160, {"excludePages": [12, 15]})   # page ids
 ```
 
 ## Auth tokens
@@ -179,23 +214,47 @@ Jobs are pre-configured, repeatable report-generation tasks defined in the CxRep
 ```python
 jobs = client.get_jobs()
 
-# Start a new run
-run = client.start_job_run(job_id=42, request_body={"params": {}, "data": {}})
+# Start a new run. With an idempotencyKey the request is safe to retry:
+# repeating the key returns the existing run instead of starting another one.
+run = client.start_job_run(job_id=42, request_body={
+    "params": {},
+    "data": {},
+    "idempotencyKey": "invoices-2026-12",
+})
 run_id = run["jobRunId"]
 
-# Poll until the run finishes
+# Poll until the run finishes or only entries awaiting review are left.
+# Entries are created in the background after the start: a run with "entries" == 0
+# reports finished, but may still be preparing.
 while True:
-    status = client.get_job_run_status(job_id=42, run_id=run_id)
-    if status.get("finished"):
-        break
     time.sleep(3)
+    status = client.get_job_run_status(job_id=42, run_id=run_id)
+    awaiting_review = not status["finished"] and status["status"]["queued"] == 0
+    if status["finished"] or awaiting_review:
+        break
 
-# If the job requires review, generate a consolidated review document.
-# The returned temporaryFileId can be polled via get_export_status / downloaded via get_export_content.
-review = client.get_run_review_document(job_id=42, run_id=run_id)
+if awaiting_review:
+    # Generate a consolidated review document. The returned temporaryFileId can be
+    # polled via get_export_status / downloaded via get_export_content.
+    review = client.get_run_review_document(job_id=42, run_id=run_id)
 
-# After approval, deliver all entries.
-client.deliver_job_run_entries(job_id=42, run_id=run_id)
+    # After approval, deliver all entries.
+    result = client.deliver_job_run_entries(job_id=42, run_id=run_id)
+    print(result)
+```
+
+List the entries of a run, filtered by `status` (`queued`, `review`, `completed`, `failed`, `cancelled`, `expired`) or `failure` (`generation`, `delivery`, `partial-delivery`). Delivering again only sends what was not delivered:
+
+```python
+failed = client.get_job_run_entries(42, run_id, failure=["delivery", "partial-delivery"], limit=1000)
+if failed["entries"]:
+    client.deliver_job_run_entries(42, run_id, entry_ids=[e["id"] for e in failed["entries"]])
+```
+
+Cancel a run. Entries that have not started are skipped; one already being generated finishes:
+
+```python
+client.cancel_job_run(job_id=42, run_id=run_id)
 ```
 
 ## Naming conventions
@@ -204,17 +263,19 @@ Python identifiers use snake_case per [PEP 8](https://peps.python.org/pep-0008/)
 
 ## Error handling
 
-All HTTP errors are wrapped in `RuntimeError` with a descriptive message:
+Failed requests raise `CxReportsError`, a `RuntimeError` with the HTTP status in `status_code` and the server's message in the text. `status_code` is `None` when there was no usable response, for example on a timeout.
 
 ```python
+from cxreports_api_client import CxReportsError
+
 try:
     pdf = client.get_pdf(999999)
-except RuntimeError as e:
-    # e.g. "HTTP error occurred: 404 Not Found ..."
-    print(e)
+except CxReportsError as e:
+    # e.g. 404, "HTTP error occurred: 404 Client Error: Not Found for url: ..."
+    print(e.status_code, e)
 ```
 
-Authentication failures (HTTP `401` / `403`) surface as `RuntimeError("Unauthenticated.")` so they can be caught distinctly from other HTTP errors if needed.
+An invalid or expired token raises `CxReportsError("Unauthenticated.")` with `status_code` 401. A missing permission is also a 401, with the server's message instead.
 
 ## TLS verification
 

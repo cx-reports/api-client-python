@@ -3,8 +3,33 @@ import base64
 import urllib.parse
 import json
 import warnings
+from datetime import datetime
 from functools import wraps
-from typing import Dict, Any
+from typing import Dict, Any, List, Union
+
+
+class CxReportsError(RuntimeError):
+    """
+    Raised when a request to the CxReports API fails.
+
+    Attributes:
+        status_code (int): The HTTP status code, or None if there was no usable response.
+    """
+    def __init__(self, message: str, status_code: int = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _get_server_message(response) -> str:
+    if response.headers.get('Content-Type', '').lower().startswith('text/html'):
+        return ""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text.strip()
+    if isinstance(body, dict) and body.get("error"):
+        return body["error"]
+    return body if isinstance(body, str) else response.text.strip()
 
 
 class CxReportClientV1:
@@ -17,11 +42,13 @@ class CxReportClientV1:
         base_url (str): The base URL for the API.
         workspace_id (int): The workspace ID for the API context.
         token (str): The authentication token used for API requests.
+        timeout (float): Seconds to wait for the server to respond. None waits indefinitely.
     """
-    def __init__(self, base_url:str, default_workspace_id:int, token:str):
+    def __init__(self, base_url:str, default_workspace_id:int, token:str, timeout:float = None):
         self.url = base_url.strip().strip("/")
         self.workspace_id = default_workspace_id
         self.token = token
+        self.timeout = timeout
 
     def __get_headers(self):
         return {
@@ -40,13 +67,17 @@ class CxReportClientV1:
             try:
                 return func(*args, **kwargs)
             except requests.exceptions.HTTPError as http_err:
-                raise RuntimeError(f"HTTP error occurred: {http_err}") from http_err
+                message = f"HTTP error occurred: {http_err}"
+                server_message = _get_server_message(http_err.response)
+                if server_message:
+                    message += f" - {server_message}"
+                raise CxReportsError(message, http_err.response.status_code) from http_err
             except requests.exceptions.ConnectionError as conn_err:
-                raise RuntimeError(f"Connection error occurred: {conn_err}") from conn_err
+                raise CxReportsError(f"Connection error occurred: {conn_err}") from conn_err
             except requests.exceptions.Timeout as timeout_err:
-                raise RuntimeError(f"Timeout occurred: {timeout_err}") from timeout_err
+                raise CxReportsError(f"Timeout occurred: {timeout_err}") from timeout_err
             except requests.exceptions.RequestException as req_err:
-                raise RuntimeError(f"An error occurred: {req_err}") from req_err
+                raise CxReportsError(f"An error occurred: {req_err}") from req_err
         return wrapper
 
     def __check_authentication(self, response):
@@ -57,15 +88,19 @@ class CxReportClientV1:
             response: The response object from requests.
 
         Raises:
-            RuntimeError: If the response indicates unauthenticated access.
+            CxReportsError: If the response indicates unauthenticated access.
         """
-        # Check status code first (401 = Unauthorized, 403 = Forbidden)
-        if response.status_code in (401, 403):
-            raise RuntimeError("Unauthenticated.")
+        # Permission denials are also 401, but carry a message
+        if response.status_code == 401 and not _get_server_message(response):
+            raise CxReportsError("Unauthenticated.", 401)
 
-        # Fallback: Check content type for HTML (backwards compatibility)
-        if response.headers.get('Content-Type', '').lower().startswith('text/html'):
-            raise RuntimeError("Unauthenticated.")
+        # With OIDC login a bad token is redirected to an HTML login page; HTML exports have Content-Disposition
+        if (
+            response.ok
+            and response.headers.get('Content-Type', '').lower().startswith('text/html')
+            and 'Content-Disposition' not in response.headers
+        ):
+            raise CxReportsError("Unauthenticated.", 401)
 
     @__handle_requests_exceptions
     def get_pdf(self, report_id: int = None, params: dict = None, workspace_id: int = None, theme: str = None, template: str = None, *, reportId: int = None):
@@ -74,7 +109,17 @@ class CxReportClientV1:
 
         Args:
             report_id (int): The ID of the report.
-            params (Optional[Dict[str, Any]]): Optional query parameters.
+            params (Optional[Dict[str, Any]]): Optional query parameters:
+                - params (dict): Report parameters
+                - data (dict | list | str): JSON data to be passed to the report
+                - tempDataId (int): ID of the temporary data object
+                - lang (str): Preferred language of the report
+                - timezone (str): Preferred timezone
+                - format (str): Document format: pdf, docx, xlsx, pptx or html (default: "pdf")
+                - includeAttachments (bool): Whether to zip the report and data attachments
+                - accessible (bool): Whether to produce an accessible PDF (PDF/UA-1)
+                - theme (str): Theme for PDF export/generation
+                - template (str): Template for PDF export/generation
             workspace_id (int, optional): The workspace ID.
             theme (str, optional): Theme for PDF export/generation.
             template (str, optional): Template for PDF export/generation.
@@ -82,7 +127,7 @@ class CxReportClientV1:
                 compatibility; emits a DeprecationWarning when used.
 
         Returns:
-            bytes: The PDF content.
+            bytes: The file content.
 
         Raises:
             RuntimeError: If any request or processing error occurs.
@@ -109,12 +154,9 @@ class CxReportClientV1:
         url = self.__get_url_with_workspace(f"reports/{report_id}/pdf", workspace_id)
         url = self.__append_query_params(url, params)
 
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
-
-        if "application/pdf" not in response.headers.get("Content-Type", "").lower():
-            raise RuntimeError("Invalid content type, expected PDF")
 
         return response.content
 
@@ -123,7 +165,7 @@ class CxReportClientV1:
         headers = self.__get_headers()
         url = self.__get_url_with_workspace("report-types", workspace_id)
 
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -145,7 +187,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace("themes", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
@@ -166,7 +208,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace("templates", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
@@ -184,7 +226,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = f"{self.url}/api/v1/workspaces"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -209,7 +251,7 @@ class CxReportClientV1:
         url = self.__get_url_with_workspace("reports", workspace_id)
         if type is not None:
             url = self.__append_query_params(url, {"type": type})
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -232,7 +274,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"reports/{report_id}/pages", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -251,14 +293,18 @@ class CxReportClientV1:
                 - data (dict): JSON data to be passed to the report
                 - lang (str): Preferred language of the report
                 - timezone (str): Preferred timezone
-                - format (str): Document format (default: "pdf")
-                - includeAttachments (bool): Whether to include attachments
+                - format (str): Document format: pdf, docx, xlsx, pptx or html (default: "pdf")
+                - includeAttachments (bool): Whether to zip the report and data attachments
+                - accessible (bool): Whether to produce an accessible PDF (PDF/UA-1)
+                - password (str): Password required to open the file (pdf, docx, xlsx, pptx)
+                - allowPrinting (bool): Whether the PDF can be printed (default: allowed)
+                - allowCopying (bool): Whether content can be copied from the PDF (default: allowed)
                 - theme (str): Theme for PDF export/generation
                 - template (str): Template for PDF export/generation
             workspace_id (int, optional): The workspace ID.
 
         Returns:
-            bytes: The PDF content.
+            bytes: The file content.
 
         Raises:
             RuntimeError: If any request or processing error occurs.
@@ -274,12 +320,9 @@ class CxReportClientV1:
         if "format" not in request_body:
             request_body["format"] = "pdf"
 
-        response = requests.post(url, headers=headers, json=request_body)
+        response = requests.post(url, headers=headers, json=request_body, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
-
-        if "application/pdf" not in response.headers.get("Content-Type", "").lower():
-            raise RuntimeError("Invalid content type, expected PDF")
 
         return response.content
     
@@ -295,9 +338,10 @@ class CxReportClientV1:
                 - data (dict): JSON data to be passed to the report
                 - lang (str): Preferred language of the report
                 - timezone (str): Preferred timezone
-                - format (str): Document format (default: "pdf")
+                - format (str): Document format: pdf, docx, xlsx, pptx or html (default: "pdf")
                 - includeAttachments (bool): Whether to zip the report and data attachments
-                - excludePages (list[int]): Array of page numbers to exclude from the report
+                - accessible (bool): Whether to produce an accessible PDF (PDF/UA-1)
+                - excludePages (list[int]): IDs of the pages to exclude, from get_report_pages
                 - tempDataId (int): ID of the temporary data object
                 - theme (str): Theme for PDF export/generation
                 - template (str): Template for PDF export/generation
@@ -320,7 +364,7 @@ class CxReportClientV1:
         if "format" not in request_body:
             request_body["format"] = "pdf"
 
-        response = requests.post(url, headers=headers, json=request_body)
+        response = requests.post(url, headers=headers, json=request_body, timeout=self.timeout)
 
         self.__check_authentication(response)
         if response.status_code != 202:
@@ -344,7 +388,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"jobs", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
@@ -359,6 +403,8 @@ class CxReportClientV1:
             request_body (Optional[Dict[str, Any]]): Request body containing:
                 - params (dict): Job parameters
                 - data (dict): JSON data to be passed to the job
+                - idempotencyKey (str): Makes the request safe to retry. Repeating a key of an
+                  existing run of the same job returns that run and starts nothing. Max 255 characters.
             workspace_id (int, optional): The workspace ID. If not provided, uses the default workspace.
     
         Returns:
@@ -372,7 +418,7 @@ class CxReportClientV1:
         url = self.__get_url_with_workspace(f"jobs/{job_id}/runs", workspace_id)
         if request_body is None:
             request_body = {}
-        response = requests.post(url, headers=headers, json=request_body)
+        response = requests.post(url, headers=headers, json=request_body, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
@@ -389,20 +435,71 @@ class CxReportClientV1:
     
         Returns:
             Dict[str, Any]: Job run status information including:
-                - finished (bool): Whether the job run has completed
+                - finished (bool): Whether the job run has completed. Stays false while entries await review.
+                - cancelled (bool): Whether the job run was cancelled
                 - entries (int): Total number of entries
-                - status (dict): Breakdown of entry statuses (queued, review, completed, errors)
+                - status (dict): Breakdown of entry statuses (queued, review, completed, errors,
+                  cancelled, expired)
     
         Raises:
             RuntimeError: If any request or processing error occurs.
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"jobs/{job_id}/runs/{run_id}/status", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
     
+    @__handle_requests_exceptions
+    def get_job_run_entries(self, job_id: int, run_id: int, status: Union[str, List[str]] = None, failure: Union[str, List[str]] = None, offset: int = 0, limit: int = 100, workspace_id: int = None):
+        """
+        Get a page of the entries of a job run, optionally filtered.
+
+        Args:
+            job_id (int): The ID of the job.
+            run_id (int): The ID of the job run.
+            status (str | List[str], optional): Only entries with these statuses: queued, review,
+                completed, failed, cancelled, expired.
+            failure (str | List[str], optional): Only entries with these failures: generation,
+                delivery, partial-delivery.
+            offset (int): Number of entries to skip.
+            limit (int): Maximum number of entries to return, 1 to 1000.
+            workspace_id (int, optional): The workspace ID. If not provided, uses the default workspace.
+
+        Returns:
+            Dict[str, Any]: total (int) and entries (list), each with id, name, status, failure and deliveries.
+
+        Raises:
+            RuntimeError: If any request or processing error occurs.
+        """
+        headers = self.__get_headers()
+        url = self.__get_url_with_workspace(f"jobs/{job_id}/runs/{run_id}/entries", workspace_id)
+        params = {"status": status, "failure": failure, "offset": offset, "limit": limit}
+        response = requests.get(url, headers=headers, params=params, timeout=self.timeout)
+        self.__check_authentication(response)
+        response.raise_for_status()
+        return response.json()
+
+    @__handle_requests_exceptions
+    def cancel_job_run(self, job_id: int, run_id: int, workspace_id: int = None):
+        """
+        Cancel a job run. Entries that have not started are skipped; one already being generated finishes.
+
+        Args:
+            job_id (int): The ID of the job.
+            run_id (int): The ID of the job run.
+            workspace_id (int, optional): The workspace ID. If not provided, uses the default workspace.
+
+        Raises:
+            RuntimeError: If any request or processing error occurs.
+        """
+        headers = self.__get_headers()
+        url = self.__get_url_with_workspace(f"jobs/{job_id}/runs/{run_id}/cancel", workspace_id)
+        response = requests.post(url, headers=headers, timeout=self.timeout)
+        self.__check_authentication(response)
+        response.raise_for_status()
+
     @__handle_requests_exceptions
     def get_run_review_document(self, job_id: int, run_id: int, workspace_id: int = None):
         """
@@ -424,32 +521,40 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"jobs/{job_id}/runs/{run_id}/generate-review-document", workspace_id)
-        response = requests.post(url, headers=headers)
+        response = requests.post(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
         return response.json()
     
     @__handle_requests_exceptions
-    def deliver_job_run_entries(self, job_id: int, run_id: int, workspace_id: int = None):
+    def deliver_job_run_entries(self, job_id: int, run_id: int, workspace_id: int = None, entry_ids: List[int] = None):
         """
-        Deliver (finalize) the entries from a completed job run.
+        Deliver the entries of a job run that are not delivered yet, after review or to retry failed deliveries.
 
-        This should be called after the job run is finished and any required reviews
-        are completed. It triggers the final delivery of all job run entries.
+        Safe to call again: entries already delivered or being delivered are left alone.
 
         Args:
             job_id (int): The ID of the job.
             run_id (int): The ID of the job run.
             workspace_id (int, optional): The workspace ID. If not provided, uses the default workspace.
+            entry_ids (List[int], optional): Only deliver these entries, at most 10000. If not
+                provided, delivers the whole run.
+
+        Returns:
+            Dict[str, Any]: What was queued and skipped: entries, queued, deliveriesQueued, inProgress,
+                delivered, skipped and, when nothing was queued, message. None if the server is an
+                older version that returns no result.
 
         Raises:
             RuntimeError: If any request or processing error occurs.
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"jobs/{job_id}/runs/{run_id}/deliver", workspace_id)
-        response = requests.post(url, headers=headers)
+        request_body = None if entry_ids is None else {"entryIds": entry_ids}
+        response = requests.post(url, headers=headers, json=request_body, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
+        return response.json() if response.content else None
     
     @__handle_requests_exceptions
     def create_auth_token(self):
@@ -464,20 +569,22 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = f"{self.url}/api/v1/nonce-tokens"
-        response = requests.post(url, headers=headers)
+        response = requests.post(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
         return response.json()
 
     @__handle_requests_exceptions
-    def push_temporary_data(self, data:dict, workspace_id: int = None):
+    def push_temporary_data(self, data:dict, workspace_id: int = None, expiry_date: datetime = None):
         """
         Push temporary data to the API.
 
         Args:
             data (Dict[str, Any]): The data to be pushed.
             workspace_id (int, optional): The workspace ID. If not provided, uses the default workspace.
+            expiry_date (datetime, optional): When the data expires. Use a timezone-aware value. If not
+                provided, the server decides.
 
         Returns:
             Dict[str, Any]: The response from the API.
@@ -491,8 +598,10 @@ class CxReportClientV1:
         data = {
             "content": data
         }
+        if expiry_date is not None:
+            data["expiryDate"] = expiry_date.isoformat()
 
-        response = requests.post(url, headers=headers, json=data)
+        response = requests.post(url, headers=headers, json=data, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -504,7 +613,9 @@ class CxReportClientV1:
 
         Args:
             report_id (int): The ID of the report.
-            query_params (Optional[Dict[str, Any]]): Optional query parameters for the request.
+            query_params (Optional[Dict[str, Any]]): Optional query parameters: params, data, tempDataId,
+                lang, timezone, theme, template and excludePages (IDs of the pages to exclude, from
+                get_report_pages).
 
         Returns:
             str: The preview URL.
@@ -536,7 +647,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"exports/{temp_file_id}/status", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -559,7 +670,7 @@ class CxReportClientV1:
         """
         headers = self.__get_headers()
         url = self.__get_url_with_workspace(f"exports/{temp_file_id}/content", workspace_id)
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=self.timeout)
         self.__check_authentication(response)
         response.raise_for_status()
 
@@ -586,7 +697,7 @@ class CxReportClientV1:
 
         if 'params' in query_params and isinstance(query_params['params'], dict):
             json_params = json.dumps(query_params['params'])
-            encoded_params = base64.urlsafe_b64encode(json_params.encode()).decode()
+            encoded_params = base64.b64encode(json_params.encode()).decode()
             params['params'] = encoded_params
 
         if 'nonce' in query_params and isinstance(query_params['nonce'], str):
@@ -594,6 +705,8 @@ class CxReportClientV1:
 
         if 'data' in query_params and isinstance(query_params['data'], str):
             params['data'] = query_params['data']
+        elif 'data' in query_params and isinstance(query_params['data'], (dict, list)):
+            params['data'] = json.dumps(query_params['data'])
 
         if 'timezone' in query_params and isinstance(query_params['timezone'], str):
             params['timezone'] = query_params['timezone']
@@ -607,11 +720,20 @@ class CxReportClientV1:
         if 'includeAttachments' in query_params and isinstance(query_params['includeAttachments'], bool):
             params['includeAttachments'] = query_params['includeAttachments']
 
+        if 'format' in query_params and isinstance(query_params['format'], str):
+            params['format'] = query_params['format']
+
+        if 'accessible' in query_params and isinstance(query_params['accessible'], bool):
+            params['accessible'] = query_params['accessible']
+
+        if 'excludePages' in query_params and isinstance(query_params['excludePages'], list):
+            params['excludePages'] = query_params['excludePages']
+
         if 'theme' in query_params and isinstance(query_params['theme'], str):
             params['theme'] = query_params['theme']
 
         if 'template' in query_params and isinstance(query_params['template'], str):
             params['template'] = query_params['template']
 
-        return f"{url}?{urllib.parse.urlencode(params)}"
+        return f"{url}?{urllib.parse.urlencode(params, doseq=True)}"
     
