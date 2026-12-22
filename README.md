@@ -20,7 +20,7 @@ The client wraps the CxReports v1 REST API. It handles authentication, URL const
 pip install cxreports-api-client
 ```
 
-Requires Python 3.7+ and `requests`.
+Requires Python 3.7+ and `requests`. Python 3.11 or later is recommended: older versions no longer get security fixes, and versions before 3.10 can only install `requests` and `urllib3` releases with known vulnerabilities.
 
 ## Quick start
 
