@@ -6,7 +6,7 @@ with open("README.md", "r") as fh:
 setup(
     name="cxreports_api_client",
     description="Connect to CxReports API from your application.",
-    version="0.0.5",
+    version="0.0.6",
     packages=find_packages(),
     long_description=long_description,
     long_description_content_type="text/markdown",
